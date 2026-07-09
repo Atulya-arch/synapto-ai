@@ -1,0 +1,60 @@
+import { NextResponse } from "next/server";
+import { getServerSession } from "next-auth/next";
+import { authOptions } from "../auth/[...nextauth]/route";
+import { prisma } from "@/lib/prisma";
+import { callGrok } from "@/lib/grok";
+
+const planCache = new Map<string, { hash: string; plan: any }>();
+
+export async function GET() {
+  const session = await getServerSession(authOptions);
+  if (!session || !session.user) {
+    return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
+  }
+
+  try {
+    const userId = (session.user as any).id;
+    const tasks = await prisma.task.findMany({
+      where: { userId, completed: false },
+      orderBy: { createdAt: "desc" },
+      take: 5
+    });
+
+    // Calculate a hash based on task IDs, titles, and completed state to verify change bounds
+    const tasksHash = tasks.map(t => `${t.id}-${t.completed}-${t.title}`).join("|");
+    
+    const cached = planCache.get(userId);
+    if (cached && cached.hash === tasksHash) {
+      return NextResponse.json({ plan: cached.plan });
+    }
+
+    let prompt = "";
+    if (tasks.length === 0) {
+      prompt = `Create a default sample optimal study plan for a neuroscience student. Return ONLY a valid JSON array of 3 objects, no extra explanation text or markdown blocks. Format: [{"id": "1", "title": "Explore AI Brain Tutor (Try 'Action Potential' Analogy)", "duration": "5 min", "tag": "AI Tutor"}, {"id": "2", "title": "Create 'Neuroplasticity' Note & Analyze Concepts", "duration": "10 min", "tag": "Note Workspace"}, {"id": "3", "title": "Generate a rapid Active Recall Quiz", "duration": "15 min", "tag": "Active Recall"}]`;
+    } else {
+      const taskTitles = tasks.map(t => `Task ID: ${t.id} - Title: "${t.title}" (Priority: ${t.priority}, Category: ${t.category})`).join(", ");
+      prompt = `Analyze these user tasks and generate an optimal study timeline plan. Tasks: ${taskTitles}. Return ONLY a JSON array of 3 objects with keys "id", "title", "duration", "tag". You MUST set the "id" property of each plan item to the corresponding Task ID provided in the list. Ensure "duration" is a string like "25 min" and "tag" is a short strategy tag. Return ONLY valid raw JSON array, no formatting wrapper, no markdown blocks.`;
+    }
+
+    const aiResponse = await callGrok(prompt);
+    let plan = [];
+    try {
+      const cleanJson = aiResponse.replace(/```json/g, "").replace(/```/g, "").trim();
+      plan = JSON.parse(cleanJson);
+    } catch {
+      plan = [
+        { id: "1", title: "Explore AI Brain Tutor (Try 'Action Potential' Analogy)", duration: "5 min", tag: "AI Tutor" },
+        { id: "2", title: "Create 'Neuroplasticity' Note & Analyze Concepts", duration: "10 min", tag: "Note Workspace" },
+        { id: "3", title: "Generate a rapid Active Recall Quiz", duration: "15 min", tag: "Active Recall" }
+      ];
+    }
+
+    // Cache the compiled study plan
+    planCache.set(userId, { hash: tasksHash, plan });
+
+    return NextResponse.json({ plan });
+  } catch (error) {
+    console.error("Error generating study plan:", error);
+    return NextResponse.json({ error: "Internal Server Error" }, { status: 500 });
+  }
+}

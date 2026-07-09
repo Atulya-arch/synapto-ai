@@ -1,0 +1,127 @@
+datasource db {
+  provider = "postgresql"
+  url      = env("DATABASE_URL")
+}
+
+generator client {
+  provider = "prisma-client-js"
+}
+
+model User {
+  id        String   @id @default(cuid())
+  email     String   @unique
+  name      String?
+  password  String
+  streak    Int      @default(1)
+  mastery   Int      @default(0)
+  xp        Int      @default(0)
+  level     Int      @default(1)
+  lastActive DateTime @default(now())
+  streakFreezes Int      @default(0)
+  prevStreak    Int      @default(0)
+  weekBadgeEarned Boolean  @default(false)
+  monthlyBadgeEarned Boolean @default(false)
+  streak60Earned  Boolean  @default(false)
+  streak90Earned  Boolean  @default(false)
+  streak180Earned Boolean  @default(false)
+  streak365Earned Boolean  @default(false)
+  notes     Note[]
+  quizzes   Quiz[]
+  tasks     Task[]
+  flashcards Flashcard[]
+  createdAt DateTime @default(now())
+}
+
+model Note {
+  id        String   @id @default(cuid())
+  title     String
+  content   String
+  summary   String?
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  flashcards Flashcard[]
+  flashcardsGenerated Boolean @default(false)
+  attachments Attachment[]
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+}
+
+enum FileStatus {
+  PENDING
+  PROCESSING
+  COMPLETED
+  FAILED
+}
+
+model Attachment {
+  id            String     @id @default(cuid())
+  url           String     // Uploadthing CDN file URL
+  fileName      String     // Original file upload name
+  mimeType      String     // File type descriptor
+  size          Int        // Size in bytes
+  status        FileStatus @default(PENDING)
+  extractedText String?    @db.Text
+  noteId        String
+  note          Note       @relation(fields: [noteId], references: [id], onDelete: Cascade)
+  uploadedAt    DateTime   @default(now())
+
+  @@index([noteId])
+}
+
+model Quiz {
+  id         String         @id @default(cuid())
+  title      String
+  difficulty String         @default("medium") // easy, medium, hard
+  score      Int?           // User's performance score (e.g. 3)
+  analytics  String?        // AI performance breakdown
+  questions  QuizQuestion[]
+  userId     String
+  user       User           @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt  DateTime       @default(now())
+
+  @@index([userId, createdAt])
+  @@index([userId, score])
+}
+
+model QuizQuestion {
+  id       String   @id @default(cuid())
+  question String
+  options  String   // Store options as JSON string to support SQLite
+  answer   String
+  quizId   String
+  quiz     Quiz     @relation(fields: [quizId], references: [id], onDelete: Cascade)
+
+  @@index([quizId])
+}
+
+model Task {
+  id          String    @id @default(cuid())
+  title       String
+  completed   Boolean   @default(false)
+  priority    String    @default("medium") // low, medium, high
+  dueDate     DateTime?
+  category    String    @default("General") // Exam, Revision, Project, General
+  productivityTip String?
+  userId      String
+  user        User      @relation(fields: [userId], references: [id], onDelete: Cascade)
+  createdAt   DateTime  @default(now())
+
+  @@index([userId, completed])
+  @@index([userId, createdAt])
+}
+
+model Flashcard {
+  id        String   @id @default(cuid())
+  front     String
+  back      String
+  category  String   @default("General")
+  userId    String
+  user      User     @relation(fields: [userId], references: [id], onDelete: Cascade)
+  noteId    String?
+  note      Note?    @relation(fields: [noteId], references: [id], onDelete: Cascade)
+  createdAt DateTime @default(now())
+
+  @@index([userId, createdAt])
+  @@index([noteId])
+}
