@@ -1,6 +1,6 @@
 "use client";
 
-import { useState, useEffect } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useRouter, useSearchParams } from "next/navigation";
 import Link from "next/link";
 import { 
@@ -121,6 +121,20 @@ export default function NotesClient({ initialNotes }: NotesClientProps) {
   const [isUploading, setIsUploading] = useState(false);
   const [isDragActive, setIsDragActive] = useState(false);
   const [uploadProgress, setUploadProgress] = useState<number | null>(null);
+  const pollingIntervalRef = useRef<ReturnType<typeof setInterval> | null>(null);
+
+  const clearAttachmentPolling = () => {
+    if (pollingIntervalRef.current) {
+      clearInterval(pollingIntervalRef.current);
+      pollingIntervalRef.current = null;
+    }
+  };
+
+  useEffect(() => {
+    return () => {
+      clearAttachmentPolling();
+    };
+  }, []);
 
   const fetchAttachments = async (noteId: string) => {
     try {
@@ -128,49 +142,54 @@ export default function NotesClient({ initialNotes }: NotesClientProps) {
       if (res.ok) {
         const data = await res.json();
         setAttachments(data);
-        
-        // Resume polling for any processing/pending attachments
-        data.forEach((att: any) => {
-          if (att.status === "PENDING" || att.status === "PROCESSING") {
-            pollAttachmentStatus(att.id, noteId);
-          }
-        });
+
+        const hasPendingOrProcessing = data.some(
+          (att: any) => att.status === "PENDING" || att.status === "PROCESSING"
+        );
+
+        if (hasPendingOrProcessing) {
+          clearAttachmentPolling();
+          pollingIntervalRef.current = setInterval(async () => {
+            try {
+              const pollRes = await fetch(`/api/notes/${noteId}/attachments`);
+              if (!pollRes.ok) return;
+
+              const pollData = await pollRes.json();
+              setAttachments(pollData);
+
+              const stillPendingOrProcessing = pollData.some(
+                (att: any) => att.status === "PENDING" || att.status === "PROCESSING"
+              );
+
+              if (!stillPendingOrProcessing) {
+                clearAttachmentPolling();
+
+                if (pollData.some((att: any) => att.status === "COMPLETED")) {
+                  const notesRes = await fetch("/api/notes");
+                  if (notesRes.ok) {
+                    const notesData = await notesRes.json();
+                    setNotes(notesData);
+                    const updatedNote = notesData.find((n: any) => n.id === noteId);
+                    if (updatedNote) {
+                      setActiveNote(updatedNote);
+                      setEditorTitle(updatedNote.title);
+                      setEditorContent(updatedNote.content);
+                    }
+                  }
+                }
+                return;
+              }
+            } catch (err) {
+              clearAttachmentPolling();
+            }
+          }, 2500);
+        } else {
+          clearAttachmentPolling();
+        }
       }
     } catch (err) {
       console.error("Failed to fetch attachments:", err);
     }
-  };
-
-  const pollAttachmentStatus = (attachmentId: string, noteId: string) => {
-    const interval = setInterval(async () => {
-      try {
-        const res = await fetch(`/api/notes/${noteId}/attachments`);
-        if (res.ok) {
-          const data = await res.json();
-          setAttachments(data);
-          const currentFile = data.find((a: any) => a.id === attachmentId);
-          if (currentFile && (currentFile.status === "COMPLETED" || currentFile.status === "FAILED")) {
-            clearInterval(interval);
-            // If processing succeeded, reload the note content in the editor
-            if (currentFile.status === "COMPLETED") {
-              const notesRes = await fetch("/api/notes");
-              if (notesRes.ok) {
-                const notesData = await notesRes.json();
-                setNotes(notesData);
-                const updatedNote = notesData.find((n: any) => n.id === noteId);
-                if (updatedNote) {
-                  setActiveNote(updatedNote);
-                  setEditorTitle(updatedNote.title);
-                  setEditorContent(updatedNote.content);
-                }
-              }
-            }
-          }
-        }
-      } catch (err) {
-        clearInterval(interval);
-      }
-    }, 2500);
   };
 
   const handleDrag = (e: React.DragEvent) => {
@@ -238,8 +257,8 @@ export default function NotesClient({ initialNotes }: NotesClientProps) {
             body: JSON.stringify({ attachmentId: data.attachment.id, noteId: activeNote.id }),
           });
 
-          // Start polling status
-          pollAttachmentStatus(data.attachment.id, activeNote.id);
+          // Start polling status for this note
+          fetchAttachments(activeNote.id);
         } else {
           alert("File upload failed.");
         }
@@ -327,8 +346,6 @@ export default function NotesClient({ initialNotes }: NotesClientProps) {
       setEditorContent(note.content);
       setIsDirty(false);
     }
-
-    triggerAIAnalysis(note.id);
   };
 
   const handleCreateNote = async () => {
@@ -352,31 +369,33 @@ export default function NotesClient({ initialNotes }: NotesClientProps) {
     }
   };
 
+  const saveNoteOnly = async () => {
+    if (!activeNote) return null;
+
+    const res = await fetch(`/api/notes/${activeNote.id}`, {
+      method: "PUT",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ title: editorTitle, content: editorContent }),
+    });
+
+    const updated = await res.json();
+    if (!res.ok) {
+      return null;
+    }
+
+    setNotes(prev => prev.map(n => n.id === updated.id ? updated : n));
+    setActiveNote(updated);
+    setIsDirty(false);
+    localStorage.removeItem("note_draft_" + updated.id);
+
+    return updated;
+  };
+
   const handleSaveNote = async () => {
     if (!activeNote) return;
     setIsSaving(true);
     try {
-      const res = await fetch(`/api/notes/${activeNote.id}`, {
-        method: "PUT",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ title: editorTitle, content: editorContent }),
-      });
-      const updated = await res.json();
-      if (res.ok) {
-        setNotes(prev => prev.map(n => n.id === updated.id ? updated : n));
-        setActiveNote(updated);
-        setIsDirty(false); // Clear dirty/draft state since manual save just ran
-        localStorage.removeItem("note_draft_" + updated.id); // clear browser draft on sync
-        triggerAIAnalysis(updated.id);
-
-        // 🔑 Only on explicit Save: trigger AI flashcard + quiz generation
-        // This intentionally does NOT run on auto-draft saves
-        fetch("/api/notes/generate-on-save", {
-          method: "POST",
-          headers: { "Content-Type": "application/json" },
-          body: JSON.stringify({ noteId: updated.id }),
-        }).catch(err => console.warn("Generate-on-save silently failed:", err));
-      }
+      await saveNoteOnly();
     } catch (err) {
       console.error(err);
     } finally {
@@ -411,13 +430,17 @@ export default function NotesClient({ initialNotes }: NotesClientProps) {
   const handleAISummarize = async () => {
     if (!activeNote) return;
     setIsSummarizing(true);
-    await handleSaveNote();
+    const updated = await saveNoteOnly();
+    if (!updated) {
+      setIsSummarizing(false);
+      return;
+    }
 
     try {
       const res = await fetch("/api/notes/summarize", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ noteId: activeNote.id }),
+        body: JSON.stringify({ noteId: updated.id }),
       });
       const updatedNote = await res.json();
       if (res.ok) {
@@ -432,16 +455,21 @@ export default function NotesClient({ initialNotes }: NotesClientProps) {
   };
 
   const handleAIGenerateQuiz = async () => {
-    if (!activeNote) return;
+    if (!activeNote || isGeneratingQuiz) return;
+
+    const generationId = crypto.randomUUID();
     setIsGeneratingQuiz(true);
     setQuizSuccessMessage("");
-    await handleSaveNote();
 
     try {
+      if (isDirty) {
+        await saveNoteOnly();
+      }
+
       const res = await fetch("/api/quiz/generate", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ noteId: activeNote.id }),
+        body: JSON.stringify({ noteId: activeNote.id, generationId }),
       });
       const quiz = await res.json();
       if (res.ok) {

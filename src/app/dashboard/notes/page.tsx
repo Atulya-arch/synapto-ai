@@ -1,7 +1,7 @@
 import { Suspense } from "react";
 import { redirect } from "next/navigation";
 import { getServerSession } from "next-auth/next";
-import { authOptions } from "../../api/auth/[...nextauth]/route";
+import { authOptions } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import NotesClient from "@/components/NotesClient";
 
@@ -12,7 +12,7 @@ export default async function NotesPage() {
     redirect("/login");
   }
 
-  const userId = (session.user as any).id;
+  const userId = session.user.id;
   const notes = await prisma.note.findMany({
     where: { userId },
     orderBy: { createdAt: "desc" },

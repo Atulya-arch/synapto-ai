@@ -19,7 +19,7 @@ interface Question {
   id: string;
   question: string;
   options: string; // JSON string
-  answer: string;
+  answer?: string;
 }
 
 interface Quiz {
@@ -124,14 +124,16 @@ export default function QuizClient({ initialQuizzes }: QuizClientProps) {
     }
   };
 
-  const handleOptionClick = (option: string, correctAnswer: string, questionId: string) => {
+  const handleOptionClick = (option: string, correctAnswer: string | undefined, questionId: string) => {
     if (selectedOption) return; // Prevent double clicking
     setSelectedOption(option);
     setUserAnswers(prev => ({ ...prev, [questionId]: option }));
-    const correct = option === correctAnswer;
-    setIsCorrect(correct);
-    if (correct) {
-      setScore(prev => prev + 1);
+    if (correctAnswer) {
+      const correct = option === correctAnswer;
+      setIsCorrect(correct);
+      if (correct) {
+        setScore(prev => prev + 1);
+      }
     }
   };
 
@@ -151,10 +153,7 @@ export default function QuizClient({ initialQuizzes }: QuizClientProps) {
         origin: { y: 0.6 }
       });
 
-      // Synchronously compute final score count
-      const finalScore = activeQuiz.questions.filter(q => userAnswers[q.id] === q.answer).length;
-
-      // Submit score and answers for performance analysis
+      // Submit user answers for authoritative server-side grading and analysis
       setIsAnalyzing(true);
       try {
         const res = await fetch("/api/quiz/submit", {
@@ -162,17 +161,18 @@ export default function QuizClient({ initialQuizzes }: QuizClientProps) {
           headers: { "Content-Type": "application/json" },
           body: JSON.stringify({
             quizId: activeQuiz.id,
-            score: finalScore,
             answers: userAnswers,
           }),
         });
         const data = await res.json();
         if (res.ok) {
+          setScore(data.score ?? 0);
           setAnalyticsResult(data.analytics);
+          setActiveQuiz(data);
           setQuizzes(prev => prev.map(q => q.id === data.id ? data : q));
         }
       } catch (err) {
-        console.error(err);
+        console.error("Failed to submit quiz answers:", err);
       } finally {
         setIsAnalyzing(false);
       }
@@ -447,20 +447,30 @@ export default function QuizClient({ initialQuizzes }: QuizClientProps) {
                     {getParsedOptions(activeQuiz.questions[currentQuestionIdx].options).map((option) => {
                       const isSelected = selectedOption === option;
                       const correctAnswer = activeQuiz.questions[currentQuestionIdx].answer;
-                      const isOptionCorrect = option === correctAnswer;
+                      const isOptionCorrect = correctAnswer ? option === correctAnswer : false;
 
                       let buttonStyle = "bg-white dark:bg-zinc-900/60 border-slate-200 dark:border-zinc-800 text-slate-700 dark:text-zinc-300 hover:bg-slate-50 dark:hover:bg-zinc-800 hover:text-slate-950 dark:hover:text-white";
                       let indicatorIcon = null;
 
                       if (selectedOption) {
-                        if (isOptionCorrect) {
-                          buttonStyle = "bg-emerald-500/10 border-emerald-500/30 text-emerald-600 dark:text-emerald-400 font-semibold";
-                          indicatorIcon = <CheckCircle2 size={16} className="text-emerald-500 dark:text-emerald-400 shrink-0" />;
-                        } else if (isSelected) {
-                          buttonStyle = "bg-rose-500/10 border-rose-500/30 text-rose-600 dark:text-rose-400 font-semibold";
-                          indicatorIcon = <XCircle size={16} className="text-rose-650 dark:text-rose-400 shrink-0" />;
+                        if (correctAnswer) {
+                          if (isOptionCorrect) {
+                            buttonStyle = "bg-emerald-500/10 border-emerald-500/30 text-emerald-600 dark:text-emerald-400 font-semibold";
+                            indicatorIcon = <CheckCircle2 size={16} className="text-emerald-500 dark:text-emerald-400 shrink-0" />;
+                          } else if (isSelected) {
+                            buttonStyle = "bg-rose-500/10 border-rose-500/30 text-rose-600 dark:text-rose-400 font-semibold";
+                            indicatorIcon = <XCircle size={16} className="text-rose-600 dark:text-rose-400 shrink-0" />;
+                          } else {
+                            buttonStyle = "bg-slate-50/50 dark:bg-zinc-950/40 border-slate-100 dark:border-zinc-900 text-slate-400 dark:text-zinc-600 opacity-60";
+                          }
                         } else {
-                          buttonStyle = "bg-slate-50/50 dark:bg-zinc-950/40 border-slate-100 dark:border-zinc-900 text-slate-400 dark:text-zinc-650 opacity-60";
+                          // Answer is hidden during active test (server-side grading)
+                          if (isSelected) {
+                            buttonStyle = "bg-primary/10 border-primary/40 text-primary dark:text-brand-pink font-semibold shadow-sm";
+                            indicatorIcon = <CheckCircle2 size={16} className="text-primary dark:text-brand-pink shrink-0" />;
+                          } else {
+                            buttonStyle = "bg-slate-50/50 dark:bg-zinc-950/40 border-slate-100 dark:border-zinc-900 text-slate-400 dark:text-zinc-600 opacity-60";
+                          }
                         }
                       }
 

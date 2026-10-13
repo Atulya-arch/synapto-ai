@@ -1,6 +1,6 @@
 import { redirect } from "next/navigation";
 import { getServerSession } from "next-auth/next";
-import { authOptions } from "../../api/auth/[...nextauth]/route";
+import { authOptions } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import FlashcardsClient from "@/components/FlashcardsClient";
 
@@ -11,7 +11,7 @@ export default async function FlashcardsPage() {
     redirect("/login");
   }
 
-  const userId = (session.user as any).id;
+  const userId = session.user.id;
 
   const flashcards = await prisma.flashcard.findMany({
     where: { userId },

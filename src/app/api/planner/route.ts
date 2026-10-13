@@ -1,8 +1,9 @@
 import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth/next";
-import { authOptions } from "../auth/[...nextauth]/route";
+import { authOptions } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { callGrok } from "@/lib/grok";
+import { checkUserRateLimit, withRequestDedup } from "@/lib/ai-control";
 
 const planCache = new Map<string, { hash: string; plan: any }>();
 
@@ -13,7 +14,14 @@ export async function GET() {
   }
 
   try {
-    const userId = (session.user as any).id;
+    const userId = session.user.id;
+
+    const rateLimit = checkUserRateLimit(userId, "planner", { maxRequests: 1, windowMs: 30000 });
+    if (!rateLimit.allowed) {
+      console.info("[ai-limit] User rate limited: planner");
+      return NextResponse.json({ error: "RATE_LIMITED", retryAfter: rateLimit.retryAfterSec }, { status: 429 });
+    }
+
     const tasks = await prisma.task.findMany({
       where: { userId, completed: false },
       orderBy: { createdAt: "desc" },
@@ -36,18 +44,22 @@ export async function GET() {
       prompt = `Analyze these user tasks and generate an optimal study timeline plan. Tasks: ${taskTitles}. Return ONLY a JSON array of 3 objects with keys "id", "title", "duration", "tag". You MUST set the "id" property of each plan item to the corresponding Task ID provided in the list. Ensure "duration" is a string like "25 min" and "tag" is a short strategy tag. Return ONLY valid raw JSON array, no formatting wrapper, no markdown blocks.`;
     }
 
-    const aiResponse = await callGrok(prompt);
-    let plan = [];
-    try {
-      const cleanJson = aiResponse.replace(/```json/g, "").replace(/```/g, "").trim();
-      plan = JSON.parse(cleanJson);
-    } catch {
-      plan = [
-        { id: "1", title: "Explore AI Brain Tutor (Try 'Action Potential' Analogy)", duration: "5 min", tag: "AI Tutor" },
-        { id: "2", title: "Create 'Neuroplasticity' Note & Analyze Concepts", duration: "10 min", tag: "Note Workspace" },
-        { id: "3", title: "Generate a rapid Active Recall Quiz", duration: "15 min", tag: "Active Recall" }
-      ];
-    }
+    const dedupeKey = `inflight:planner:${userId}:${tasksHash}`;
+    const plan = await withRequestDedup(dedupeKey, "planner", async () => {
+      const aiResponse = await callGrok(prompt);
+      let parsedPlan = [];
+      try {
+        const cleanJson = aiResponse.replace(/```json/g, "").replace(/```/g, "").trim();
+        parsedPlan = JSON.parse(cleanJson);
+      } catch {
+        parsedPlan = [
+          { id: "1", title: "Explore AI Brain Tutor (Try 'Action Potential' Analogy)", duration: "5 min", tag: "AI Tutor" },
+          { id: "2", title: "Create 'Neuroplasticity' Note & Analyze Concepts", duration: "10 min", tag: "Note Workspace" },
+          { id: "3", title: "Generate a rapid Active Recall Quiz", duration: "15 min", tag: "Active Recall" }
+        ];
+      }
+      return parsedPlan;
+    });
 
     // Cache the compiled study plan
     planCache.set(userId, { hash: tasksHash, plan });

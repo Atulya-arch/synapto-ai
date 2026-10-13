@@ -14,36 +14,46 @@ export interface XpResult {
  * @param amount - The amount of XP to add (must be positive)
  */
 export async function awardUserXp(userId: string, amount: number): Promise<XpResult> {
-
-  // Fetch current user stats
-  const user = await prisma.user.findUnique({
-    where: { id: userId },
-    select: { xp: true, level: true },
-  });
-
-  if (!user) {
-    throw new Error("User not found");
+  if (amount <= 0) {
+    const user = await prisma.user.findUnique({
+      where: { id: userId },
+      select: { xp: true, level: true },
+    });
+    if (!user) {
+      throw new Error("User not found");
+    }
+    return {
+      xp: user.xp,
+      level: user.level,
+      leveledUp: false,
+    };
   }
 
-  const currentXp = user.xp;
-  const currentLevel = user.level;
+  return await prisma.$transaction(async (tx) => {
+    // 1. Atomic increment directly in DB to prevent lost updates under concurrency
+    const updatedUser = await tx.user.update({
+      where: { id: userId },
+      data: {
+        xp: { increment: amount },
+      },
+      select: { xp: true, level: true },
+    });
 
-  const newXp = Math.max(0, currentXp + amount);
-  const newLevel = Math.floor(newXp / 500) + 1;
-  const leveledUp = newLevel > currentLevel;
+    // 2. Derive new level: Level = Math.floor(XP / 500) + 1
+    const newLevel = Math.floor(updatedUser.xp / 500) + 1;
+    const leveledUp = newLevel > updatedUser.level;
 
-  // Update in database
-  await prisma.user.update({
-    where: { id: userId },
-    data: {
-      xp: newXp,
-      level: newLevel,
-    },
+    if (leveledUp) {
+      await tx.user.update({
+        where: { id: userId },
+        data: { level: newLevel },
+      });
+    }
+
+    return {
+      xp: updatedUser.xp,
+      level: Math.max(updatedUser.level, newLevel),
+      leveledUp,
+    };
   });
-
-  return {
-    xp: newXp,
-    level: newLevel,
-    leveledUp,
-  };
 }

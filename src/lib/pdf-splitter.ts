@@ -3,11 +3,45 @@
 // never bundled by Turbopack — it is loaded natively at runtime.
 
 import path from 'path';
+import { createCanvas } from '@napi-rs/canvas';
 
 export interface PdfPage {
   pageIndex: number;
   text: string;
   isSearchable: boolean;
+  imageBuffer?: Buffer;
+}
+
+async function renderPdfPageToPng(buffer: Buffer, pageIndex: number): Promise<Buffer> {
+  try {
+    const pdfjsLib = await import('pdfjs-dist/legacy/build/pdf.mjs' as any);
+    const workerPath = path.join(process.cwd(), 'node_modules', 'pdfjs-dist', 'legacy', 'build', 'pdf.worker.mjs');
+    pdfjsLib.GlobalWorkerOptions.workerSrc = workerPath;
+
+    const loadingTask = pdfjsLib.getDocument({
+      data: new Uint8Array(buffer),
+      useSystemFonts: true,
+      disableFontFace: true,
+    });
+    const pdf = await loadingTask.promise;
+    const page = await pdf.getPage(pageIndex);
+    const viewport = page.getViewport({ scale: 1.75 });
+    const width = Math.max(1, Math.ceil(viewport.width));
+    const height = Math.max(1, Math.ceil(viewport.height));
+
+    const canvas = createCanvas(width, height);
+    const context = canvas.getContext('2d');
+
+    await page.render({
+      canvasContext: context as any,
+      viewport,
+    }).promise;
+
+    return Buffer.from(canvas.toBuffer('image/png'));
+  } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    throw new Error(`Failed to render PDF page ${pageIndex} to PNG: ${message}`);
+  }
 }
 
 /**
@@ -17,10 +51,7 @@ export interface PdfPage {
  */
 export async function parsePdfPages(buffer: Buffer): Promise<PdfPage[]> {
   try {
-    // Dynamic ESM import — works because pdfjs-dist is excluded from bundling
     const pdfjsLib = await import('pdfjs-dist/legacy/build/pdf.mjs' as any);
-
-    // Resolve the worker file path on disk
     const workerPath = path.join(process.cwd(), 'node_modules', 'pdfjs-dist', 'legacy', 'build', 'pdf.worker.mjs');
     pdfjsLib.GlobalWorkerOptions.workerSrc = workerPath;
 
@@ -41,11 +72,22 @@ export async function parsePdfPages(buffer: Buffer): Promise<PdfPage[]> {
         (item: any) => item.str
       );
       const cleanText = strings.join(' ').trim();
-      pdfPages.push({
+      const isSearchable = cleanText.length > 50;
+      const pdfPage: PdfPage = {
         pageIndex: i,
         text: cleanText,
-        isSearchable: cleanText.length > 50,
-      });
+        isSearchable,
+      };
+
+      if (!isSearchable) {
+        try {
+          pdfPage.imageBuffer = await renderPdfPageToPng(buffer, i);
+        } catch (renderErr) {
+          console.warn(`[pdf-splitter] Failed to render scanned PDF page ${i} to PNG:`, renderErr);
+        }
+      }
+
+      pdfPages.push(pdfPage);
     }
 
     return pdfPages;

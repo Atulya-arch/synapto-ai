@@ -93,14 +93,34 @@ export async function hybridOCR(
   const complex = isComplexPage(buffer);
 
   if (complex) {
-    // Complex page → Gemini Vision / Groq Vision
+    // Complex page → Attempt Vision AI first, fallback to Tesseract
     console.log(`[hybridOCR] Complex page detected → routing to Vision AI: ${fileName}`);
-    const text = await visionFn(buffer, mimeType, fileName);
-    return { text, method: "vision" };
+    try {
+      const text = await visionFn(buffer, mimeType, fileName);
+      if (text && text.trim().length > 0) {
+        return { text: text.trim(), method: "vision" };
+      }
+    } catch (visionErr) {
+      console.warn(`[hybridOCR] Vision failed for ${fileName}, falling back to local Tesseract OCR:`, visionErr);
+    }
+
+    const fallbackText = await runTesseractOCR(buffer);
+    return { text: fallbackText, method: "tesseract" };
   } else {
-    // Simple scanned text page → Tesseract (local, free)
+    // Simple scanned text page → Tesseract (local, free, fast)
     console.log(`[hybridOCR] Simple page detected → routing to Tesseract: ${fileName}`);
     const text = await runTesseractOCR(buffer);
+    if (!text || text.includes("Failed to process page") || text.includes("No readable text detected")) {
+      try {
+        console.log(`[hybridOCR] Tesseract detected no text, attempting Vision AI fallback for: ${fileName}`);
+        const visionText = await visionFn(buffer, mimeType, fileName);
+        if (visionText && visionText.trim().length > 0) {
+          return { text: visionText.trim(), method: "vision" };
+        }
+      } catch (err) {
+        console.warn(`[hybridOCR] Vision AI fallback also failed for ${fileName}`);
+      }
+    }
     return { text, method: "tesseract" };
   }
 }

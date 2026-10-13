@@ -1,51 +1,160 @@
+import { z } from "zod";
+
 const GROK_API_URL = "https://api.x.ai/v1/chat/completions";
+const AI_PROVIDER_COOLDOWN_MS = Number(process.env.AI_PROVIDER_COOLDOWN_MS ?? "60000");
+
+let groqCooldownUntil = 0;
+let geminiCooldownUntil = 0;
+
+// ─── Zod Schemas for LLM Outputs ─────────────────────────────────────────────
+
+export const FlashcardSchema = z.object({
+  front: z.string().min(1, "Front text is required").max(500),
+  back: z.string().min(1, "Back text is required").max(2000),
+});
+
+export const FlashcardsListSchema = z.array(FlashcardSchema).min(1);
+
+export const QuizQuestionSchema = z.object({
+  question: z.string().min(1, "Question text is required"),
+  options: z.array(z.string().min(1)).min(2, "At least 2 options required"),
+  answer: z.string().min(1, "Answer is required"),
+});
+
+export const QuizQuestionsListSchema = z.array(QuizQuestionSchema).min(1);
+
+export const NoteConceptSchema = z.object({
+  concept: z.string().min(1),
+  definition: z.string().min(1),
+  suggestedQuiz: z.string().min(1),
+  difficulty: z.string().default("Medium"),
+});
+
+/**
+ * Resilient JSON parser for LLM outputs:
+ * Strips markdown code blocks, extracts JSON boundaries, handles objects wrapping arrays,
+ * and validates strictly against a Zod schema.
+ */
+export function safeParseAiJson<T>(
+  rawText: string,
+  schema: z.ZodType<T>
+): { success: true; data: T } | { success: false; error: string } {
+  try {
+    let candidate = rawText.trim();
+    if (candidate.startsWith("```json")) {
+      candidate = candidate.replace(/^```json\s*/i, "").replace(/```\s*$/, "").trim();
+    } else if (candidate.startsWith("```")) {
+      candidate = candidate.replace(/^```\s*/i, "").replace(/```\s*$/, "").trim();
+    }
+
+    // Isolate JSON object or array boundaries if surrounded by conversational filler
+    const firstBracket = candidate.search(/[{\[]/);
+    if (firstBracket !== -1) {
+      const isArray = candidate[firstBracket] === "[";
+      const lastBracket = isArray ? candidate.lastIndexOf("]") : candidate.lastIndexOf("}");
+      if (lastBracket > firstBracket) {
+        candidate = candidate.slice(firstBracket, lastBracket + 1);
+      }
+    }
+
+    const parsed = JSON.parse(candidate);
+
+    // Direct validation
+    const directResult = schema.safeParse(parsed);
+    if (directResult.success) {
+      return { success: true, data: directResult.data };
+    }
+
+    // Handle common LLM pattern where an array is wrapped inside an object key
+    // e.g. { "flashcards": [...] } or { "questions": [...] }
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      for (const val of Object.values(parsed)) {
+        const nestedResult = schema.safeParse(val);
+        if (nestedResult.success) {
+          return { success: true, data: nestedResult.data };
+        }
+      }
+    }
+
+    return { success: false, error: directResult.error.message };
+  } catch (err) {
+    const message = err instanceof Error ? err.message : "Malformed JSON";
+    return { success: false, error: message };
+  }
+}
 
 export async function callGrok(prompt: string): Promise<string> {
   const apiKey = process.env.GROK_API_KEY;
   const geminiKey = process.env.GEMINI_API_KEY;
+  const now = Date.now();
+  let groqRateLimited = false;
 
   // ── Route A: Groq / xAI ───────────────────────────────────────────────────
   if (apiKey && apiKey !== "your-grok-api-key" && apiKey.trim() !== "") {
+    if (groqCooldownUntil > now) {
+      groqRateLimited = true;
+      console.warn("[ai-provider] Groq cooldown active");
+    }
+
     const isGroq = apiKey.startsWith("gsk_");
     const apiUrl = isGroq
       ? "https://api.groq.com/openai/v1/chat/completions"
       : "https://api.x.ai/v1/chat/completions";
-    const apiModel = isGroq ? "llama-3.3-70b-versatile" : "grok-2-latest";
+    const apiModel = isGroq ? "openai/gpt-oss-120b" : "grok-2-latest";
 
-    try {
-      const res = await fetch(apiUrl, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          Authorization: `Bearer ${apiKey}`,
-        },
-        body: JSON.stringify({
-          model: apiModel,
-          messages: [{ role: "user", content: prompt }],
-        }),
-      });
+    if (!groqRateLimited) {
+      try {
+        const res = await fetch(apiUrl, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            Authorization: `Bearer ${apiKey}`,
+          },
+          body: JSON.stringify({
+            model: apiModel,
+            messages: [{ role: "user", content: prompt }],
+          }),
+        });
 
-      if (res.ok) {
-        const data = await res.json();
-        const text = data.choices?.[0]?.message?.content;
-        if (text && text.trim().length > 20) {
-          console.log(`[grok] ${isGroq ? "Groq" : "xAI"} success.`);
-          return text;
+        if (res.ok) {
+          const data = await res.json();
+          const text = data.choices?.[0]?.message?.content;
+          if (text && text.trim().length > 20) {
+            console.log(`[grok] ${isGroq ? "Groq" : "xAI"} success.`);
+            return text;
+          }
+        } else {
+          const errText = await res.text();
+
+          if (res.status === 429) {
+            groqCooldownUntil = Date.now() + AI_PROVIDER_COOLDOWN_MS;
+            groqRateLimited = true;
+            console.warn(`[ai-provider] ${isGroq ? "Groq" : "xAI"} cooldown activated`);
+          }
+
+          console.warn(`[grok] ${isGroq ? "Groq" : "xAI"} API error (${res.status}): ${errText.substring(0, 300)}`);
         }
-      } else {
-        const errText = await res.text();
-        console.warn(`[grok] ${isGroq ? "Groq" : "xAI"} API error (${res.status}): ${errText.substring(0, 300)}`);
+      } catch (error) {
+        console.error("[grok] fetch error:", error);
       }
-    } catch (error) {
-      console.error("[grok] fetch error:", error);
     }
+  }
+
+  if (groqRateLimited) {
+    console.warn("[grok] Skipping Gemini fallback due to Groq cooldown/rate-limit state.");
+    return generateMockResponse(prompt);
   }
 
   // ── Route B: Gemini text fallback ─────────────────────────────────────────
   if (geminiKey && geminiKey.trim() !== "") {
+    if (geminiCooldownUntil > now) {
+      console.warn("[ai-provider] Gemini cooldown active");
+      return generateMockResponse(prompt);
+    }
+
     try {
       console.log("[grok] Trying Gemini text fallback...");
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${geminiKey}`;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent?key=${geminiKey}`;
       const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -64,7 +173,26 @@ export async function callGrok(prompt: string): Promise<string> {
         }
       } else {
         const errText = await res.text();
-        console.warn(`[grok] Gemini text fallback failed (${res.status}): ${errText.substring(0, 300)}`);
+
+        if (res.status === 429) {
+          geminiCooldownUntil = Date.now() + AI_PROVIDER_COOLDOWN_MS;
+          console.warn("[ai-provider] Gemini cooldown activated");
+        }
+
+        const statusLabel =
+          res.status === 404
+            ? "invalid/unavailable model"
+            : res.status === 429
+              ? "quota/rate limit"
+              : res.status === 400
+                ? "invalid request"
+                : res.status === 401 || res.status === 403
+                  ? "authentication/permission"
+                  : "provider/server error";
+
+        console.warn(
+          `[grok] Gemini text fallback failed (${res.status}: ${statusLabel}): ${errText.substring(0, 300)}`
+        );
       }
     } catch (error) {
       console.error("[grok] Gemini text fallback fetch error:", error);

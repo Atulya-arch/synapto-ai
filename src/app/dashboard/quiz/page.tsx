@@ -1,6 +1,6 @@
 import { redirect } from "next/navigation";
 import { getServerSession } from "next-auth/next";
-import { authOptions } from "../../api/auth/[...nextauth]/route";
+import { authOptions } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import QuizClient from "@/components/QuizClient";
 
@@ -11,7 +11,7 @@ export default async function QuizPage() {
     redirect("/login");
   }
 
-  const userId = (session.user as any).id;
+  const userId = session.user.id;
 
   const quizzes = await prisma.quiz.findMany({
     where: { userId },
@@ -23,18 +23,18 @@ export default async function QuizPage() {
     },
   });
 
-  const serializedQuizzes = quizzes.map((q: any) => ({
+  const serializedQuizzes = quizzes.map((q) => ({
     id: q.id,
     title: q.title,
     difficulty: q.difficulty,
     score: q.score,
     analytics: q.analytics,
     createdAt: q.createdAt.toISOString(),
-    questions: q.questions.map((question: any) => ({
+    questions: q.questions.map((question) => ({
       id: question.id,
       question: question.question,
       options: question.options,
-      answer: question.answer,
+      ...(q.score !== null ? { answer: question.answer } : {}),
     })),
   }));
 

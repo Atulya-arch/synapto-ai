@@ -1,5 +1,3 @@
-import { generateMockOCR } from "@/lib/pipeline";
-
 /**
  * Sends an image/file buffer to Gemini Vision or Groq Vision for deep analysis.
  * Uses rich, detailed prompts to extract maximum study-relevant content.
@@ -65,11 +63,10 @@ This image has been uploaded for study purposes. Your task:
 
 Format as detailed markdown study notes. Include ALL information — be comprehensive, not brief.`;
 
-  // ── Route A: Gemini Vision (gemini-2.0-flash) ─────────────────────────────
+  // ── Route A: Gemini Vision (gemini-flash-lite-latest) ─────────────────────
   if (geminiKey && geminiKey.trim() !== "") {
     try {
-      // gemini-2.0-flash supports AQ. key format and multimodal vision
-      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-2.0-flash:generateContent?key=${geminiKey}`;
+      const url = `https://generativelanguage.googleapis.com/v1beta/models/gemini-flash-lite-latest:generateContent?key=${geminiKey}`;
       const res = await fetch(url, {
         method: "POST",
         headers: { "Content-Type": "application/json" },
@@ -103,14 +100,27 @@ Format as detailed markdown study notes. Include ALL information — be comprehe
         }
       } else {
         const errText = await res.text();
-        console.warn(`[vision] Gemini Vision failed (${res.status}): ${errText.substring(0, 200)}. Trying Groq Vision.`);
+        const statusLabel =
+          res.status === 404
+            ? "invalid/unavailable model"
+            : res.status === 429
+              ? "quota/rate limit"
+              : res.status === 400
+                ? "invalid request"
+                : res.status === 401 || res.status === 403
+                  ? "authentication/permission"
+                  : "provider/server error";
+
+        console.warn(
+          `[vision] Gemini Vision failed (${res.status}: ${statusLabel}): ${errText.substring(0, 200)}. Trying Groq Vision.`
+        );
       }
     } catch (err) {
       console.error("[vision] Gemini Vision fetch error:", err);
     }
   }
 
-  // ── Route B: Groq Vision (llama-3.2-11b-vision-instant) ──────────────────
+  // ── Route B: Groq Vision (qwen/qwen3.8-27b) ──────────────────────────────
   if (groqKey && groqKey.startsWith("gsk_") && mimeType.startsWith("image/")) {
     try {
       const res = await fetch("https://api.groq.com/openai/v1/chat/completions", {
@@ -120,7 +130,7 @@ Format as detailed markdown study notes. Include ALL information — be comprehe
           Authorization: `Bearer ${groqKey}`,
         },
         body: JSON.stringify({
-          model: "meta-llama/llama-4-scout-17b-16e-instruct",
+          model: "qwen/qwen3.8-27b",
           temperature: 0.1,
           max_tokens: 4096,
           messages: [
@@ -157,7 +167,7 @@ Format as detailed markdown study notes. Include ALL information — be comprehe
     }
   }
 
-  // ── Route C: Final fallback ────────────────────────────────────────────────
-  console.warn(`[vision] All Vision APIs failed for ${fileName}, using mock OCR.`);
-  return generateMockOCR(fileName);
+  // ── Route C: Providers exhausted ──────────────────────────────────────────
+  console.warn(`[vision] All Vision APIs failed for ${fileName}.`);
+  throw new Error(`All Vision AI providers failed to process file "${fileName}".`);
 }

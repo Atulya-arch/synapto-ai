@@ -4,47 +4,68 @@ import { processImageWithVision } from "@/lib/vision-processor";
 import { hybridOCR } from "@/lib/ocr-router";
 import { callGrok } from "@/lib/grok";
 
-// Smart OCR helper exported globally
-export function generateMockOCR(filename: string): string {
-  const lowerName = filename.toLowerCase();
-  let content = "";
 
-  if (lowerName.includes("bio") || lowerName.includes("cell") || lowerName.includes("life")) {
-    content = `### 🧬 Cellular Respiration & Mitochondria Structure
-The mitochondria is a double-membrane bound organelle found in most eukaryotic organisms.
-* **Outer Membrane:** Contains channel proteins called porins.
-* **Inner Membrane:** Folded into folds called cristae, hosting the Electron Transport Chain (ETC).
-* **Matrix:** Fluid contains citric acid cycle enzymes, DNA, and ribosomes.
-* **Formula:** $C_6H_{12}O_6 + 6O_2 \rightarrow 6CO_2 + 6H_2O + \text{ATP}$`;
-  } else if (lowerName.includes("phys") || lowerName.includes("force") || lowerName.includes("mechanic")) {
-    content = `### 🍎 Classical Mechanics & Newton's Second Law
-Newton's second law states that the rate of change of momentum of a body is directly proportional to the force applied.
-* **Equation:** $\\vec{F} = m\\vec{a}$
-* **Kinetic Friction:** $f_k = \\mu_k N$
-* **Work-Energy Theorem:** $W_{net} = \\Delta K = \\frac{1}{2}mv_f^2 - \\frac{1}{2}mv_i^2$`;
-  } else {
-    content = `### 📚 Concept Reference: Core Study Notes
-* **Summary:** Highlighted definitions, formulas, and diagrams parsed from study guide.
-* **Recall Point:** Synthesize main workflows and structural processes of the notes.`;
+
+function chunkSearchablePagesByPage(searchablePageBlocks: string[], maxCharsPerChunk = 18000): string[][] {
+  const chunks: string[][] = [];
+  let currentChunk: string[] = [];
+  let currentLength = 0;
+
+  for (const block of searchablePageBlocks) {
+    const nextLength = currentLength + block.length + 2;
+
+    if (currentChunk.length > 0 && (nextLength > maxCharsPerChunk || currentChunk.length >= 25)) {
+      chunks.push(currentChunk);
+      currentChunk = [];
+      currentLength = 0;
+    }
+
+    currentChunk.push(block);
+    currentLength += block.length;
   }
 
-  return `[Vision OCR Analysis: ${filename}]\n\n${content}`;
+  if (currentChunk.length > 0) {
+    chunks.push(currentChunk);
+  }
+
+  return chunks;
+}
+
+function buildSearchablePdfPrompt(pageBlocks: string[]): string {
+  return `You are an expert academic note-taker. The following PDF content has been extracted page-by-page and labeled with page boundaries.
+
+Your task:
+1. Preserve all academic information, including headings, subheadings, definitions, equations, formulas, lists, and key points.
+2. Keep the page context useful and visible by preserving labels like === PAGE X === when relevant.
+3. Reformat the content into clean, structured Markdown.
+4. Do NOT summarize or omit content.
+5. Do NOT add commentary like "Here are the notes".
+6. Start directly with the content and preserve the original structure as much as possible.
+
+${pageBlocks.join("\n\n")}`;
 }
 
 // Background Processor Engine
 export async function runBackgroundPipeline(attachmentId: string, noteId: string) {
   try {
-    // 1. Fetch attachment record
+    // 1. Fetch attachment record and atomically claim it before expensive work starts.
     const attachment = await prisma.attachment.findUnique({
       where: { id: attachmentId },
+      select: { id: true, status: true, url: true, mimeType: true, fileName: true },
     });
     if (!attachment) return;
+    if (attachment.status === "COMPLETED") return;
+    if (attachment.status === "PROCESSING") return;
 
-    // Update status to PROCESSING
-    await prisma.attachment.update({
-      where: { id: attachmentId },
+    const claimed = await prisma.attachment.updateMany({
+      where: {
+        id: attachmentId,
+        status: { in: ["PENDING", "FAILED"] },
+      },
       data: { status: "PROCESSING" },
     });
+
+    if (claimed.count === 0) return;
 
     // 2. Fetch the file buffer
     let buffer: Buffer;
@@ -68,63 +89,83 @@ export async function runBackgroundPipeline(attachmentId: string, noteId: string
       try {
         const pages = await parsePdfPages(buffer);
         const processedPages: string[] = [];
+        const searchablePageBlocks: string[] = [];
+        const scannedPageBlocks: string[] = [];
 
         for (const page of pages) {
           if (page.isSearchable) {
-            // ✅ Searchable text page → Groq for deep structured notes
-            const prompt = `You are an expert academic note-taker. The following is raw extracted text from page ${page.pageIndex} of a student's PDF document.
-
-Your task:
-1. Reformat the text into clean, well-structured markdown study notes
-2. Preserve ALL headings, subheadings, and document hierarchy
-3. Keep EVERY equation, formula, and mathematical expression — write them clearly
-4. Highlight key terms using **bold**
-5. Convert any list-like text into proper bullet points or numbered lists
-6. If there are definitions, format them as: **Term**: explanation
-7. Do NOT summarize or shorten — preserve all academic detail
-8. Do NOT add commentary like "Here are the notes" — start directly with the content
-
-Raw page text:
-${page.text}`;
-            const cleanedText = await callGrok(prompt);
-            processedPages.push(`### 📄 Page ${page.pageIndex}\n${cleanedText}`);
+            const pageText = page.text.trim();
+            if (pageText) {
+              searchablePageBlocks.push(`=== PAGE ${page.pageIndex} ===\n${pageText}`);
+            }
           } else {
             // ✅ Scanned page → Hybrid OCR Router
-            //    Simple pages  → Tesseract.js (local, free)
-            //    Complex pages → Gemini Vision / Groq Vision
-            const pageFileName = `${attachment.fileName}-page-${page.pageIndex}.png`;
-            const { text: ocrText, method } = await hybridOCR(
-              buffer,
-              "image/png",
-              pageFileName,
-              processImageWithVision
-            );
-            const label = method === "tesseract"
-              ? `### 📄 Page ${page.pageIndex} (Tesseract OCR)`
-              : `### 📊 Page ${page.pageIndex} (Gemini Vision)`;
-            processedPages.push(`${label}\n${ocrText}`);
+            //    Only pass valid rendered PNG image buffers
+            if (page.imageBuffer && page.imageBuffer.length > 0) {
+              const pageFileName = `${attachment.fileName}-page-${page.pageIndex}.png`;
+              const { text: ocrText, method } = await hybridOCR(
+                page.imageBuffer,
+                "image/png",
+                pageFileName,
+                processImageWithVision
+              );
+              const label = method === "tesseract"
+                ? `### 📄 Page ${page.pageIndex} (Tesseract OCR)`
+                : `### 📊 Page ${page.pageIndex} (Vision AI)`;
+              scannedPageBlocks.push(`${label}\n${ocrText.trim()}`);
+            } else if (page.text.trim()) {
+              searchablePageBlocks.push(`=== PAGE ${page.pageIndex} ===\n${page.text.trim()}`);
+            }
           }
+        }
+
+        if (searchablePageBlocks.length > 0) {
+          const pageChunks = chunkSearchablePagesByPage(searchablePageBlocks);
+          const searchableResults: string[] = [];
+
+          for (const chunk of pageChunks) {
+            const prompt = buildSearchablePdfPrompt(chunk);
+            const cleanedText = await callGrok(prompt);
+            searchableResults.push(cleanedText.trim());
+          }
+
+          processedPages.push(...searchableResults.filter(Boolean));
+        }
+
+        if (scannedPageBlocks.length > 0) {
+          processedPages.push(...scannedPageBlocks);
         }
 
         extractedText = processedPages.join("\n\n");
       } catch (pdfError) {
-        // Fallback: Worker failed to initialize — treat whole PDF as a single vision job
-        console.warn("PDF page splitter failed, falling back to vision processing:", pdfError);
-        const prompt = `This is a PDF document uploaded by a student. Perform detailed OCR to extract all text, describe all diagrams and charts, and format everything as clean markdown study notes.`;
+        // Fallback: Page splitter failed — attempt direct multimodal Vision processing for whole PDF
+        console.warn("PDF page splitter failed, falling back to direct vision processing:", pdfError);
         extractedText = await processImageWithVision(buffer, "application/pdf", attachment.fileName);
-        if (!extractedText || extractedText.includes("mock")) {
-          // Final fallback: generate mock summary
-          extractedText = generateMockOCR(attachment.fileName);
+        if (!extractedText || extractedText.trim().length === 0) {
+          throw new Error(`Failed to extract text from PDF "${attachment.fileName}": all OCR/Vision models failed.`);
         }
       }
     } else if (attachment.mimeType.startsWith("image/")) {
-      // Image vision flow
-      extractedText = await processImageWithVision(buffer, attachment.mimeType, attachment.fileName);
+      // Image vision flow with local Tesseract OCR fallback
+      try {
+        extractedText = await processImageWithVision(buffer, attachment.mimeType, attachment.fileName);
+      } catch (visionErr) {
+        console.warn(`[pipeline] Vision AI failed for ${attachment.fileName}, falling back to local Tesseract OCR:`, visionErr);
+        const { runTesseractOCR } = require("@/lib/ocr-router");
+        extractedText = await runTesseractOCR(buffer);
+      }
+
+      if (!extractedText || extractedText.trim().length === 0 || extractedText.includes("Failed to process page")) {
+        throw new Error(`Failed to extract text from image "${attachment.fileName}": all vision and OCR processors failed.`);
+      }
     } else {
-      extractedText = "Unsupported attachment type.";
+      throw new Error(`Unsupported attachment MIME type: ${attachment.mimeType}`);
     }
 
     const cleanExtracted = extractedText.trim();
+    if (!cleanExtracted || cleanExtracted.length < 5) {
+      throw new Error(`No readable text could be extracted from attachment "${attachment.fileName}".`);
+    }
 
     // 4. Fetch the note record
     const note = await prisma.note.findUnique({ where: { id: noteId } });
@@ -136,8 +177,8 @@ ${page.text}`;
     //    ⚠️ Flashcards, Quiz, and Summary are NOT generated here.
     //    They will be triggered when the user explicitly clicks Save on the note.
     await prisma.$transaction(async (tx) => {
-      // Update Attachment: mark completed and save extracted text
-      await tx.attachment.update({
+      // Record may disappear if the attachment is deleted while processing.
+      const attachmentUpdated = await tx.attachment.updateMany({
         where: { id: attachmentId },
         data: {
           status: "COMPLETED",
@@ -145,8 +186,11 @@ ${page.text}`;
         },
       });
 
-      // Append extracted content to Note body
-      await tx.note.update({
+      if (attachmentUpdated.count === 0) {
+        return;
+      }
+
+      await tx.note.updateMany({
         where: { id: noteId },
         data: {
           content: updatedContent,
@@ -155,12 +199,18 @@ ${page.text}`;
     });
 
   } catch (error) {
-    console.error("Asynchronous processing failure:", error);
+    const errorMsg = error instanceof Error ? error.message : "Processing failed";
+    console.error(`[pipeline] Asynchronous processing failure for ${attachmentId}:`, errorMsg);
     try {
       await prisma.attachment.update({
         where: { id: attachmentId },
-        data: { status: "FAILED" },
+        data: {
+          status: "FAILED",
+          extractedText: `Extraction Error: ${errorMsg}`,
+        },
       });
-    } catch (e) {}
+    } catch (e) {
+      console.error("[pipeline] Failed to update attachment to FAILED status:", e);
+    }
   }
 }

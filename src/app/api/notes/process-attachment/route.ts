@@ -1,6 +1,6 @@
 import { NextResponse } from "next/server";
 import { getServerSession } from "next-auth/next";
-import { authOptions } from "../../auth/[...nextauth]/route";
+import { authOptions } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 import { runBackgroundPipeline } from "@/lib/pipeline";
 
@@ -10,19 +10,31 @@ export async function POST(request: Request) {
     return NextResponse.json({ error: "Unauthorized" }, { status: 401 });
   }
 
+  const userId = session.user.id;
+
   try {
     const { attachmentId, noteId } = await request.json();
     if (!attachmentId || !noteId) {
       return NextResponse.json({ error: "Attachment ID and Note ID are required" }, { status: 400 });
     }
 
-    // Set status to PROCESSING
-    await prisma.attachment.update({
-      where: { id: attachmentId },
-      data: { status: "PROCESSING" },
+    // Security: Verify that the note belongs to the authenticated user AND the attachment belongs to that note
+    const note = await prisma.note.findFirst({
+      where: { id: noteId, userId },
+      include: {
+        attachments: {
+          where: { id: attachmentId },
+          select: { id: true, status: true },
+        },
+      },
     });
 
-    // Run processing pipeline asynchronously and return response immediately
+    if (!note || note.attachments.length === 0) {
+      return NextResponse.json({ error: "Attachment or Note not found or unauthorized" }, { status: 404 });
+    }
+
+    // The pipeline itself atomically claims PENDING/FAILED attachments before starting work.
+    // This prevents concurrent triggers from processing the same attachment twice.
     runBackgroundPipeline(attachmentId, noteId);
 
     return NextResponse.json({

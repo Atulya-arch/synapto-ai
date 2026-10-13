@@ -1,6 +1,6 @@
 import { createUploadthing, type FileRouter } from "uploadthing/next";
 import { getServerSession } from "next-auth/next";
-import { authOptions } from "../auth/[...nextauth]/route";
+import { authOptions } from "@/lib/auth";
 import { prisma } from "@/lib/prisma";
 
 const f = createUploadthing();
@@ -23,13 +23,17 @@ export const ourFileRouter = {
         throw new Error("Missing note ID header");
       }
 
-      return { userId: (session.user as any).id, noteId };
+      return { userId: session.user.id, noteId };
     })
     .onUploadComplete(async ({ metadata, file }) => {
       // Create Attachment record in DB with PENDING status
+      if (!file.ufsUrl) {
+        throw new Error("UploadThing did not return a CDN URL.");
+      }
+
       const attachment = await prisma.attachment.create({
         data: {
-          url: file.url,
+          url: file.ufsUrl,
           fileName: file.name,
           mimeType: file.type,
           size: file.size,
